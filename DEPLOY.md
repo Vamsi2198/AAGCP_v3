@@ -50,7 +50,26 @@ Cloud Run scales to zero — cheapest for an intermittent demo.
     POST /scan                    uncapped PII inventory
     POST /clean                   re-embed poisoned subset in place
     POST /query       {role}      role-gated retrieval
-    POST /erase       {subject}   reference-counted crypto-shred
+    POST /erase       {subject}   reference-counted crypto-shred (gate-gated)
+    POST /wipe                    delete all vectors (gate-gated)
+
+## Action gate (/gate/*)
+`/erase` and `/wipe` execute only on a signed `ALLOW` from the pre-execution
+action gate (`aagcp/gate`); otherwise the decision (`DENY` / `HOLD_FOR_APPROVAL`
+/ `INCONCLUSIVE_UNMEASURED`) is returned and nothing runs. Every decision is
+ed25519-signed and hash-chained into `gate_attestation.json` (override with
+`AAGCP_GATE_LOG`; on Render mount a persistent disk and point it there, the
+default path does not survive deploys).
+
+    POST /gate/evaluate        {kind, subject, params?}  dry decision
+    POST /gate/close_erasure   {action_id, attestation_class}  G3 join
+    GET  /gate/policy          current policy + chain status
+    GET  /gate/decisions       full signed audit trail
+    GET  /gate/verify_chain    tamper check on the chain
+
+Env knobs: `AAGCP_GATE_AUTONOMY_TIER` (highest risk tier the agent may run
+alone, default 2), `AAGCP_GATE_BLAST` (reach above which an action is
+elevated, default 100).
 
 ## Going to a REAL vector DB
 Swap `InMemoryConnector` in `server.py` for `PineconeConnector` /

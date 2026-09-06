@@ -1,7 +1,7 @@
 # AAGCP-Vector PRO
 
 **Connect to a production vector database, find every piece of PII already
-embedded in it, and clean it in place — without breaking retrieval.***
+embedded in it, and clean it in place — without breaking retrieval.**
 
 Most enterprises don't have a clean, greenfield RAG pipeline. They have an
 existing vector index, already full of un-redacted PII, with models serving

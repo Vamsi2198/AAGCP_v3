@@ -13,3 +13,4 @@ __pycache__/
 *.log
 .env
 .aagcp_vault_state.json
+gate_attestation.json

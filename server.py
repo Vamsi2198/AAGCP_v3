@@ -27,7 +27,7 @@ connector (Pinecone/Qdrant/pgvector) from aagcp.store.connectors for production
 — the endpoints don't change. See SMOKE_TEST.md.
 """
 from __future__ import annotations
-import base64, io, json, os, random, re, string, tempfile, logging
+import base64, hashlib, io, json, os, random, re, string, tempfile, logging
 import importlib
 import itertools
 import threading
@@ -62,6 +62,10 @@ from aagcp.scan.scanner import Scanner
 from aagcp.migrate.migrator import Migrator
 from aagcp.retrieve.retriever import GovernedRetriever
 from aagcp.report.pdf import build_audit_pdf
+from aagcp.gate import (
+    ActionGate, ActionRequest, Decision, Evidence, EvidenceStatus,
+    Forecast, Policy, Reversibility,
+)
 
 
 class TraceCollector:
@@ -1007,6 +1011,11 @@ class Engine:
         self.store = PineconeConnector(self._pinecone_index)
         self.vault = PseudonymVault(path=str(VAULT_STATE_FILE), secret=SECRET)
         self.scanner = Scanner(self.detector)
+        self._gate_lock = threading.Lock()
+        self.gate = self._build_gate()
+        logger.info(f"[GATE] Action gate initialised (autonomy_tier={self.gate.policy.autonomy_tier}, "
+                    f"blast_threshold={self.gate.policy.blast_threshold}, "
+                    f"signing={'ed25519' if self.gate._sk is not None else 'UNSIGNED'})")
         self._cleaned = False
         self.last_report = None
         self.last_uploaded_ids: list[str] = []
@@ -1508,6 +1517,16 @@ class Engine:
     @workflow(name="wipe_index")
     def wipe_all(self) -> dict:
         logger.info("[WIPE] Wiping entire vector store")
+        # Destructive and wide-reaching: the gate decides first. A wipe the
+        # forecast rates above the autonomy budget is held for a human and
+        # nothing is deleted.
+        gd = self.gate.evaluate(ActionRequest(
+            action_id=f"wipe-{uuid.uuid4().hex[:12]}",
+            kind="wipe", subject="vector-index"))
+        if gd.decision is not Decision.ALLOW:
+            logger.warning(f"[WIPE] GATE {gd.decision.value}: {gd.reason}")
+            return {"deleted": 0, "gate": gd.to_dict(),
+                    "message": f"Gate decision {gd.decision.value}: {gd.reason}"}
         total = self.store.count()
         if total == 0:
             logger.info("[WIPE] Index already empty")
@@ -1527,7 +1546,8 @@ class Engine:
         self.last_report = None
         self._cleaned = False
         logger.info(f"[WIPE] Deleted {total} vectors from index")
-        return {"deleted": total, "message": f"Deleted {total} vectors from the index."}
+        return {"deleted": total, "gate": gd.to_dict(),
+                "message": f"Deleted {total} vectors from the index."}
 
     @workflow(name="query_request")
     def query(self, role: str, query_text: str) -> dict:
@@ -1689,10 +1709,143 @@ class Engine:
             logger.error(f"[CLEAN] Error: {type(e).__name__}: {e}")
             raise
 
+    # ------------------------------------------------------------------
+    # Action gate (aagcp.gate): decides BEFORE an action executes.
+    # Decisions are signed and hash-chained into a file-backed log shared
+    # with the erasure verifier, so one audit trail covers evidence and
+    # action. Policy knobs come from the environment so an operator
+    # tightens autonomy without a code change:
+    #   AAGCP_GATE_AUTONOMY_TIER  highest risk tier the agent may run alone (default 2)
+    #   AAGCP_GATE_BLAST          reach count above which an action is elevated (default 100)
+    #   AAGCP_GATE_LOG            attestation log path (default <project>/gate_attestation.json)
+    # ------------------------------------------------------------------
+    def _build_gate(self) -> ActionGate:
+        policy = Policy(
+            deny_kinds={"drop_table", "disable_audit"},
+            require_evidence={
+                # Pre-erasure we can prove the subject's scope from the
+                # vault; the erasure attestation itself can only exist
+                # AFTER the fact and is checked by gate_close_erasure (G3).
+                "erase": ["subject_scope"],
+                "wipe": ["index_commitment"],
+            },
+            blast_threshold=int(os.getenv("AAGCP_GATE_BLAST", "100")),
+            autonomy_tier=int(os.getenv("AAGCP_GATE_AUTONOMY_TIER", "2")),
+            approver_by_kind={"erase": "dpo", "wipe": "operator"},
+        )
+        return ActionGate(
+            policy=policy,
+            simulator=self._gate_simulate,
+            evidence_fn=self._gate_evidence,
+            signing_key=hashlib.sha256(b"aagcp-gate:" + SECRET).digest(),
+            log_path=os.getenv("AAGCP_GATE_LOG", str(ROOT / "gate_attestation.json")),
+        )
+
+    def _gate_evidence(self, req: ActionRequest) -> List[Evidence]:
+        out: List[Evidence] = []
+        if req.kind == "erase":
+            try:
+                iids = self.vault.resolve_identities_by_query(req.subject)
+            except Exception as e:
+                iids = []
+                out.append(Evidence("subject_scope", EvidenceStatus.UNAVAILABLE,
+                                    f"vault resolution failed: {e}"))
+            if len(iids) == 1:
+                toks = self.vault.get_identity_tokens(iids[0])
+                out.append(Evidence("subject_scope", EvidenceStatus.PRESENT,
+                                    f"identity {iids[0]} resolves uniquely; "
+                                    f"{len(toks)} tokens in scope"))
+            elif not iids:
+                out.append(Evidence("subject_scope", EvidenceStatus.UNAVAILABLE,
+                                    "no vault identity matches this subject"))
+            else:
+                out.append(Evidence("subject_scope", EvidenceStatus.UNAVAILABLE,
+                                    f"ambiguous: {len(iids)} identity matches"))
+        if req.kind == "wipe":
+            try:
+                n = self.store.count()
+                out.append(Evidence("index_commitment", EvidenceStatus.PRESENT,
+                                    f"{n} vectors in the index at decision time"))
+            except Exception as e:
+                out.append(Evidence("index_commitment", EvidenceStatus.UNAVAILABLE,
+                                    f"index not measurable: {e}"))
+        return out
+
+    def _gate_simulate(self, req: ActionRequest) -> Forecast:
+        if req.kind == "erase":
+            iids = self.vault.resolve_identities_by_query(req.subject)
+            if len(iids) != 1:
+                return Forecast(reach=0, reversibility=Reversibility.UNKNOWN,
+                                estimated_cost=0.0,
+                                failure=f"subject resolves to {len(iids)} identities")
+            toks = self.vault.get_identity_tokens(iids[0])
+            # Crypto-shred destroys the key material; there is no undo.
+            return Forecast(reach=len(toks), reversibility=Reversibility.IRREVERSIBLE,
+                            estimated_cost=round(len(toks) * 0.01, 4))
+        if req.kind == "wipe":
+            try:
+                n = self.store.count()
+            except Exception as e:
+                return Forecast(reach=0, reversibility=Reversibility.UNKNOWN,
+                                estimated_cost=0.0, failure=str(e))
+            return Forecast(reach=n, reversibility=Reversibility.IRREVERSIBLE,
+                            estimated_cost=round(n * 0.001, 4))
+        return Forecast(reach=0, reversibility=Reversibility.UNKNOWN,
+                        estimated_cost=0.0,
+                        failure=f"no dry-run simulator for kind '{req.kind}'")
+
+    def gate_evaluate(self, kind: str, subject: str, params: dict | None = None,
+                      action_id: str | None = None,
+                      declared_reversible: bool = False) -> dict:
+        req = ActionRequest(
+            action_id=action_id or f"{kind}-{uuid.uuid4().hex[:12]}",
+            kind=kind, subject=subject, params=params or {},
+            declared_reversible=declared_reversible)
+        with self._gate_lock:
+            d = self.gate.evaluate(req)
+        logger.info(f"[GATE] {d.decision.value} {kind} on '{subject}' "
+                    f"(tier={d.tier}, receipt={d.receipt})")
+        return d.to_dict()
+
+    def gate_close_erasure(self, action_id: str, attestation_class: str) -> dict:
+        req = ActionRequest(action_id=action_id, kind="erase", subject="")
+        with self._gate_lock:
+            d = self.gate.close_erasure(req, attestation_class)
+        logger.info(f"[GATE] close_erasure {action_id}: {d.decision.value} "
+                    f"({attestation_class}, receipt={d.receipt})")
+        return d.to_dict()
+
+    def gate_policy_snapshot(self) -> dict:
+        p = self.gate.policy
+        return {
+            "deny_kinds": sorted(p.deny_kinds),
+            "deny_subjects": sorted(p.deny_subjects),
+            "require_evidence": {k: list(v) for k, v in p.require_evidence.items()},
+            "blast_threshold": p.blast_threshold,
+            "autonomy_tier": p.autonomy_tier,
+            "approver_by_kind": dict(p.approver_by_kind),
+            "max_evidence_age_s": p.max_evidence_age_s,
+            "ruleset": "gate-1.0",
+            "log_entries": len(self.gate.log.entries),
+            "chain_valid": self.gate.verify_chain(),
+        }
+
     @workflow(name="erase_subject")
     def erase(self, subject: str) -> dict:
         logger.info(f"[ERASE] Starting erase for subject='{subject}'")
         try:
+            # The gate decides BEFORE anything is destroyed. A non-ALLOW
+            # decision is returned instead of executing — a held or denied
+            # erasure never runs on "maybe".
+            gd = self.gate.evaluate(ActionRequest(
+                action_id=f"erase-{uuid.uuid4().hex[:12]}",
+                kind="erase", subject=subject))
+            if gd.decision is not Decision.ALLOW:
+                logger.warning(f"[ERASE] GATE {gd.decision.value}: {gd.reason}")
+                return {"executed": False, "subject": subject,
+                        "gate": gd.to_dict(),
+                        "message": f"Gate decision {gd.decision.value}: {gd.reason}"}
+
             # Allow mixed inputs (e.g., "name + Aadhaar") by using the
             # query resolver when available.
             if hasattr(self.vault, "resolve_identities_by_query"):
@@ -1734,6 +1887,7 @@ class Engine:
                     "tokens_destroyed": len(res["tokens_destroyed"]),
                     "tokens_retained_shared": len(res["tokens_retained_shared"]),
                     "spans": _erase_spans,
+                    "gate": gd.to_dict(),
                     "vectors_reembedded": 0, "vectors_deleted": 0,
                     "message": f"Erased '{subject}': {len(res['tokens_destroyed'])} tokens destroyed, "
                                f"{len(res['tokens_retained_shared'])} retained (shared)."}
@@ -1833,6 +1987,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(pdf)))
             self.end_headers()
             return self.wfile.write(pdf)
+        if self.path == "/gate/decisions":
+            return self._send(200, {"count": len(STATE.gate.log.entries),
+                                    "chain_valid": STATE.gate.verify_chain(),
+                                    "entries": STATE.gate.log.entries})
+        if self.path == "/gate/verify_chain":
+            return self._send(200, {"valid": STATE.gate.verify_chain(),
+                                    "entries": len(STATE.gate.log.entries),
+                                    "head": STATE.gate.log.head()})
+        if self.path == "/gate/policy":
+            return self._send(200, STATE.gate_policy_snapshot())
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -1892,6 +2056,24 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/wipe":
                 logger.info("[HTTP] /wipe endpoint")
                 return self._send(200, STATE.wipe_all())
+            if self.path == "/gate/evaluate":
+                logger.info("[HTTP] /gate/evaluate endpoint")
+                return self._send(200, STATE.gate_evaluate(
+                    kind=(b.get("kind") or "").strip(),
+                    subject=(b.get("subject") or "").strip(),
+                    params=b.get("params") if isinstance(b.get("params"), dict) else {},
+                    action_id=(b.get("action_id") or "").strip() or None,
+                    declared_reversible=bool(b.get("declared_reversible", False))))
+            if self.path == "/gate/close_erasure":
+                logger.info("[HTTP] /gate/close_erasure endpoint")
+                action_id = (b.get("action_id") or "").strip()
+                att = b.get("attestation_class")
+                if not att and isinstance(b.get("attestation"), dict):
+                    att = b["attestation"].get("classification")
+                if not action_id or not att:
+                    return self._send(400, {"error":
+                        "action_id and attestation_class (or attestation.classification) are required"})
+                return self._send(200, STATE.gate_close_erasure(action_id, str(att)))
             logger.warning(f"[HTTP] 404 - {self.path} not found")
             return self._send(404, {"error": "not found"})
         except Exception as e:
