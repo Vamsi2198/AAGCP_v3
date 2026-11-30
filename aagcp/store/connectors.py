@@ -37,6 +37,7 @@ class VectorRecord:
     vector: Optional[np.ndarray]
     source_text: Optional[str]
     metadata: dict = field(default_factory=dict)
+    text_fields: dict = field(default_factory=dict)
 
 
 class VectorStoreConnector(ABC):
@@ -112,22 +113,171 @@ class InMemoryConnector(VectorStoreConnector):
 
 class PineconeConnector(VectorStoreConnector):
     """
-    Pinecone. pip install pinecone-client.
+    Pinecone. pip install pinecone.
         from pinecone import Pinecone
         pc = Pinecone(api_key=...); index = pc.Index(host=...)
-    iter_all uses index.list()/fetch paginated; upsert/query/delete map 1:1.
+    Supports legacy vector indexes and schema-based document indexes.
     Store source_text in metadata at ingest so cleaning can re-embed from it.
     """
     name = "pinecone"
 
-    def __init__(self, index, namespace: str = ""):
+    def __init__(self, index, namespace: str = "", schema=None,
+                 text_field: Optional[str] = None,
+                 vector_field: Optional[str] = None):
         self._ix = index
         self._ns = namespace
+        schema_dict = self._as_dict(schema) if schema is not None else {}
+        self._schema_fields = schema_dict.get("fields") or {}
+        self.document_mode = any(
+            name not in ("_values", "_sparse_values")
+            for name in self._schema_fields
+        )
+        self._text_field = text_field
+        self._vector_field = vector_field
+        self._text_fields = []
+        self._embedding_field = None
+        self.uses_integrated_embeddings = False
+        if self.document_mode:
+            self._configure_document_fields()
         logger.info(f"[PINECONE] Connector initialized with namespace='{namespace}'")
         # Pinecone fetch uses query params; large ID lists can trip 414 URI limits.
         self._fetch_id_chunk_size = 50
 
+    @staticmethod
+    def _as_dict(value):
+        if isinstance(value, dict):
+            return dict(value)
+        if hasattr(value, "to_dict"):
+            return value.to_dict()
+        return {}
+
+    def _configure_document_fields(self):
+        definitions = {
+            name: self._as_dict(definition)
+            for name, definition in self._schema_fields.items()
+        }
+        field_types = {
+            name: definition.get("type")
+            for name, definition in definitions.items()
+        }
+        text_candidates = [
+            name for name, field_type in field_types.items()
+            if field_type == "string"
+        ]
+        vector_candidates = [
+            name for name, field_type in field_types.items()
+            if field_type == "dense_vector"
+        ]
+        embedding_candidates = [
+            name for name, definition in definitions.items()
+            if field_types[name] == "string" and definition.get("embed")
+        ]
+
+        if self._text_field is None:
+            if len(embedding_candidates) == 1:
+                self._text_field = embedding_candidates[0]
+            elif len(text_candidates) == 1:
+                self._text_field = text_candidates[0]
+            else:
+                raise ValueError(
+                    "Pinecone document index needs a source text field; set "
+                    "PINECONE_TEXT_FIELD to the field containing source text. "
+                    f"Schema string fields: {text_candidates}; "
+                    f"integrated embedding fields: {embedding_candidates}"
+                )
+        self._text_fields = text_candidates
+        if self._text_field not in self._text_fields:
+            self._text_fields.append(self._text_field)
+
+        if self._vector_field is not None:
+            if field_types.get(self._vector_field) != "dense_vector":
+                raise ValueError(
+                    f"PINECONE_VECTOR_FIELD '{self._vector_field}' must name "
+                    "a dense_vector field because AAGCP supplies its own embeddings."
+                )
+        elif len(vector_candidates) == 1:
+            self._vector_field = vector_candidates[0]
+        elif not vector_candidates and len(embedding_candidates) == 1:
+            self.uses_integrated_embeddings = True
+            self._embedding_field = embedding_candidates[0]
+        else:
+            raise ValueError(
+                "Pinecone document index needs one dense_vector field or one "
+                "integrated-embedding string field. Set PINECONE_VECTOR_FIELD "
+                "for a dense_vector field. "
+                f"Schema dense_vector fields: {vector_candidates}; "
+                f"integrated embedding fields: {embedding_candidates}"
+            )
+        if (self._text_field in field_types
+                and field_types[self._text_field] != "string"):
+            raise ValueError(
+                f"PINECONE_TEXT_FIELD '{self._text_field}' must be a string "
+                "field or an undeclared document metadata field."
+            )
+
+    @property
+    def source_text_field(self):
+        return self._text_field
+
+    @property
+    def _document_namespace(self):
+        return self._ns or "__default__"
+
+    def _document_records(self, response):
+        documents = getattr(response, "documents", None)
+        if documents is None and isinstance(response, dict):
+            documents = response.get("documents")
+        if not documents:
+            return []
+
+        records = []
+        for doc_id, document in documents.items():
+            fields = self._as_dict(document)
+            actual_id = fields.pop("_id", doc_id)
+            fields.pop("_score", None)
+            raw_vector = fields.get(self._vector_field)
+            vector = np.asarray(raw_vector, dtype=float) if raw_vector is not None else None
+            source_text = fields.get(self._text_field)
+            text_fields = {
+                name: fields[name] for name in self._text_fields
+                if isinstance(fields.get(name), str)
+            }
+            records.append(VectorRecord(
+                str(actual_id), vector,
+                str(source_text) if source_text is not None else None,
+                fields, text_fields,
+            ))
+        return records
+
+    @staticmethod
+    def _document_id(item):
+        if isinstance(item, dict):
+            return item.get("_id") or item.get("id")
+        return getattr(item, "id", None) or getattr(item, "_id", None)
+
+    def _fetch_document_batch(self, ids):
+        for i in range(0, len(ids), self._fetch_id_chunk_size):
+            fetched = self._ix.documents.fetch(
+                namespace=self._document_namespace,
+                ids=ids[i:i + self._fetch_id_chunk_size],
+            )
+            records = self._document_records(fetched)
+            if records:
+                yield records
+
     def count(self):
+        if self.document_mode:
+            stats = self._as_dict(self._ix.describe_index_stats())
+            namespaces = stats.get("namespaces") or {}
+            namespace_stats = namespaces.get(self._document_namespace)
+            if namespace_stats is not None:
+                namespace_stats = self._as_dict(namespace_stats)
+                return int(namespace_stats.get("vector_count", 0))
+            return sum(
+                1 for _ in self._ix.documents.list(
+                    namespace=self._document_namespace
+                )
+            )
         return int(self._ix.describe_index_stats().get("total_vector_count", 0))
 
     def _extract_ids_from_list_response(self, list_response):
@@ -316,10 +466,27 @@ class PineconeConnector(VectorStoreConnector):
 
     def iter_all(self, batch: int = 500):
         """
-        Stream ALL records in batches via index.list() pagination.
-        Pinecone's list() returns ListResponse objects with .vectors (ListItems with IDs only).
-        We then fetch the actual vector data in batches.
+        Stream every record using the API supported by the index's schema.
         """
+        if self.document_mode:
+            batch_ids = []
+            listed = 0
+            for item in self._ix.documents.list(
+                    namespace=self._document_namespace):
+                doc_id = self._document_id(item)
+                if not doc_id:
+                    continue
+                listed += 1
+                batch_ids.append(doc_id)
+                if len(batch_ids) >= batch:
+                    yield from self._fetch_document_batch(batch_ids)
+                    batch_ids = []
+            if batch_ids:
+                yield from self._fetch_document_batch(batch_ids)
+            logger.info("[PINECONE] iter_all listed documents",
+                        extra={"count": listed})
+            return
+
         list_gen = self._ix.list(namespace=self._ns if self._ns else None)
         
         # Collect IDs from all list responses
@@ -369,6 +536,16 @@ class PineconeConnector(VectorStoreConnector):
                     yield recs_batch
 
     def fetch(self, ids):
+        if self.document_mode:
+            out = []
+            for i in range(0, len(ids), self._fetch_id_chunk_size):
+                fetched = self._ix.documents.fetch(
+                    namespace=self._document_namespace,
+                    ids=ids[i:i + self._fetch_id_chunk_size],
+                )
+                out.extend(self._document_records(fetched))
+            return out
+
         out = []
         for i in range(0, len(ids), self._fetch_id_chunk_size):
             sub_ids = ids[i:i + self._fetch_id_chunk_size]
@@ -377,6 +554,27 @@ class PineconeConnector(VectorStoreConnector):
         return out
 
     def upsert(self, records):
+        if self.document_mode:
+            documents = []
+            for record in records:
+                document = {
+                    key: value for key, value in record.metadata.items()
+                    if key not in ("_id", "_score")
+                }
+                document.update(record.text_fields)
+                if record.source_text is not None:
+                    document[self._text_field] = record.source_text
+                if record.vector is not None and self._vector_field is not None:
+                    document[self._vector_field] = list(map(float, record.vector))
+                document["_id"] = record.id
+                documents.append(document)
+            for i in range(0, len(documents), 96):
+                self._ix.documents.upsert(
+                    namespace=self._document_namespace,
+                    documents=documents[i:i + 96],
+                )
+            return
+
         self._ix.upsert(namespace=self._ns, vectors=[
             {"id": r.id, "values": list(map(float, r.vector)),
              "metadata": {**r.metadata,
@@ -385,6 +583,38 @@ class PineconeConnector(VectorStoreConnector):
             for r in records])
 
     def query(self, vector, k=5, where=None):
+        if self.document_mode:
+            if self.uses_integrated_embeddings:
+                raise ValueError(
+                    "query_text is required for Pinecone integrated-embedding indexes."
+                )
+            response = self._ix.documents.search(
+                namespace=self._document_namespace,
+                top_k=k,
+                score_by=[{
+                    "type": "dense_vector",
+                    "fields": [self._vector_field],
+                    "values": list(map(float, vector)),
+                }],
+                filter=where or None,
+                include_fields=[self._text_field],
+            )
+            matches = getattr(response, "matches", None)
+            if matches is None and isinstance(response, dict):
+                matches = response.get("matches", [])
+            results = []
+            for match in matches or []:
+                fields = self._as_dict(match)
+                source_text = fields.get(self._text_field)
+                results.append({
+                    "id": str(fields.get("_id") or fields.get("id")),
+                    "score": float(fields.get("_score") or fields.get("score") or 0),
+                    "source_text": source_text,
+                    "metadata": {self._text_field: source_text}
+                    if source_text is not None else {},
+                })
+            return results
+
         res = self._ix.query(namespace=self._ns, vector=list(map(float, vector)),
                              top_k=k, include_metadata=True, filter=where or None)
         return [{"id": m["id"], "score": m["score"],
@@ -393,7 +623,58 @@ class PineconeConnector(VectorStoreConnector):
                  "metadata": m.get("metadata") or {}} for m in res["matches"]]
 
     def delete(self, ids):
+        if self.document_mode:
+            self._ix.documents.delete(
+                namespace=self._document_namespace,
+                ids=ids,
+            )
+            return
         self._ix.delete(ids=ids, namespace=self._ns)
+
+    def query_integrated(self, query_text: str, k: int = 5, where=None):
+        if not self.uses_integrated_embeddings:
+            raise RuntimeError("query_integrated requires an integrated-embedding index")
+        response = self._ix.documents.search(
+            namespace=self._document_namespace,
+            top_k=k,
+            score_by=[{
+                "type": "embed",
+                "fields": [self._embedding_field],
+                "query": query_text,
+            }],
+            filter=where or None,
+            include_fields=self._text_fields,
+        )
+        matches = getattr(response, "matches", None)
+        if matches is None and isinstance(response, dict):
+            matches = response.get("matches", [])
+        results = []
+        for match in matches or []:
+            fields = self._as_dict(match)
+            source_text = fields.get(self._text_field)
+            results.append({
+                "id": str(fields.get("_id") or fields.get("id")),
+                "score": float(fields.get("_score") or fields.get("score") or 0),
+                "source_text": source_text,
+                "metadata": {
+                    key: fields[key] for key in self._text_fields
+                    if key in fields
+                },
+            })
+        return results
+
+    def sample_records(self, limit: int = 10):
+        if not self.document_mode:
+            raise RuntimeError("sample_records is only available for document indexes")
+        listed = self._ix.documents.list(
+            namespace=self._document_namespace,
+            limit=limit,
+        )
+        ids = [
+            doc_id for item in listed
+            if (doc_id := self._document_id(item))
+        ][:limit]
+        return self.fetch(ids)
 
 
 class QdrantConnector(VectorStoreConnector):

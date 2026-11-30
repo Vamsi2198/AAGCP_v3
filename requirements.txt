@@ -2,7 +2,7 @@
     pyyaml
     reportlab
     python-dotenv
-    pinecone
+    pinecone>=10.0.0,<11
     pdfplumber
     # Optional — only used if OPENAI_API_KEY is set (API embeddings, no torch):
     openai

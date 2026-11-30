@@ -272,9 +272,12 @@ class GovernedRetriever:
         if matched_tokens:
             q = f"{q} " + " ".join(sorted(matched_tokens))
 
-        qvec = self.embedder.embed(q)
         fetch_k = max(candidate_k, k)
-        hits = self.store.query(qvec, k=fetch_k)
+        if getattr(self.store, "uses_integrated_embeddings", False):
+            hits = self.store.query_integrated(q, k=fetch_k)
+        else:
+            qvec = self.embedder.embed(q)
+            hits = self.store.query(qvec, k=fetch_k)
 
         # For identity-specific queries, keep only candidates that actually
         # contain the matched vault tokens to avoid template-similar false hits.

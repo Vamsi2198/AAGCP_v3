@@ -62,6 +62,14 @@ class Scanner:
         self.detector = detector
         logger.info(f"[SCANNER] Initialized with detector coverage: {detector.coverage()}")
 
+    @staticmethod
+    def _record_texts(rec) -> List[str]:
+        fields = getattr(rec, "text_fields", None) or {}
+        values = list(fields.values()) if fields else [rec.source_text]
+        if rec.source_text:
+            values.append(rec.source_text)
+        return list(dict.fromkeys(value for value in values if isinstance(value, str) and value))
+
     def _scan_records(self, records: Iterable, total_vectors: int | None = None, progress=None) -> ScanReport:
         rep = ScanReport(total_vectors=total_vectors if total_vectors is not None else 0,
                          detector_coverage=self.detector.coverage())
@@ -69,8 +77,11 @@ class Scanner:
         juris_ctr: Counter = Counter()
 
         for rec in records:
-            text = rec.source_text or ""
-            findings = self.detector.scan(text) if text else []
+            texts = self._record_texts(rec)
+            findings = [
+                finding for text in texts
+                for finding in self.detector.scan(text)
+            ]
 
             if findings:
                 rep.vectors_with_pii += 1
@@ -79,13 +90,13 @@ class Scanner:
                     type_ctr[f.entity_type] += 1
                     juris_ctr[f.jurisdiction or "GLOBAL"] += 1
 
-                if rec.source_text:
+                if texts:
                     rep.cleanable += 1
                 else:
                     rep.quarantine_only += 1
 
                 rep.exposures.append(VectorExposure(
-                    rec.id, findings, bool(rec.source_text),
+                    rec.id, findings, bool(texts),
                     self.detector.risk_score(findings)))
 
             rep.scanned_vectors += 1
@@ -119,8 +130,11 @@ class Scanner:
 
             for rec in chunk:
                 rep.scanned_vectors += 1
-                text = rec.source_text or ""
-                findings = self.detector.scan(text) if text else []
+                texts = self._record_texts(rec)
+                findings = [
+                    finding for text in texts
+                    for finding in self.detector.scan(text)
+                ]
 
                 if findings:
                     rep.vectors_with_pii += 1
@@ -129,7 +143,7 @@ class Scanner:
                         type_ctr[f.entity_type] += 1
                         juris_ctr[f.jurisdiction or "GLOBAL"] += 1
 
-                    if rec.source_text:
+                    if texts:
                         rep.cleanable += 1
                     else:
                         rep.quarantine_only += 1
@@ -138,9 +152,9 @@ class Scanner:
                         logger.debug(f"[SCANNER] Vector {rec.id}: {len(findings)} PII instances found")
 
                     rep.exposures.append(VectorExposure(
-                        rec.id, findings, bool(rec.source_text),
+                        rec.id, findings, bool(texts),
                         self.detector.risk_score(findings)))
-                elif rec.source_text is None:
+                elif not texts:
                     pass
 
             if progress:

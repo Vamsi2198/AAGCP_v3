@@ -1002,13 +1002,24 @@ class Engine:
         logger.info("[ENGINE] Connecting to Pinecone...")
         pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
         index_name = os.getenv("PINECONE_INDEX", "ragpii-384")
+        index_description = pc.describe_index(index_name)
         self._pinecone_index = pc.Index(name=index_name)
+        self._pinecone_schema = index_description.schema
+        self._pinecone_namespace = os.getenv("PINECONE_NAMESPACE", "")
+        self._pinecone_text_field = os.getenv("PINECONE_TEXT_FIELD")
+        self._pinecone_vector_field = os.getenv("PINECONE_VECTOR_FIELD")
         logger.info(f"[ENGINE] Connected to Pinecone index: {index_name}")
 
         # Initialize the connector so the server can inspect the index without
         # immediately seeding it. Use /connect to populate the index only when
         # desired.
-        self.store = PineconeConnector(self._pinecone_index)
+        self.store = PineconeConnector(
+            self._pinecone_index,
+            namespace=self._pinecone_namespace,
+            schema=self._pinecone_schema,
+            text_field=self._pinecone_text_field,
+            vector_field=self._pinecone_vector_field,
+        )
         self.vault = PseudonymVault(path=str(VAULT_STATE_FILE), secret=SECRET)
         self.scanner = Scanner(self.detector)
         self._gate_lock = threading.Lock()
@@ -1148,7 +1159,13 @@ class Engine:
     def reset(self, seed: int = 1) -> dict:
         logger.info(f"[RESET] Resetting engine with seed={seed}")
         random.seed(7)
-        self.store = PineconeConnector(self._pinecone_index)
+        self.store = PineconeConnector(
+            self._pinecone_index,
+            namespace=self._pinecone_namespace,
+            schema=self._pinecone_schema,
+            text_field=self._pinecone_text_field,
+            vector_field=self._pinecone_vector_field,
+        )
         logger.info(f"[RESET] PineconeConnector initialized")
         
         self.vault = PseudonymVault(path=str(VAULT_STATE_FILE), secret=SECRET)
@@ -1227,6 +1244,22 @@ class Engine:
     def pinecone_health(self) -> dict:
         logger.info("[HEALTH] Checking Pinecone connection and sample chunks directly from Pinecone")
         current_count = int(self._pinecone_index.describe_index_stats().get("total_vector_count", 0))
+        if self.store.document_mode:
+            try:
+                records = self.store.sample_records(limit=10)
+            except Exception as exc:
+                logger.exception("[HEALTH] Pinecone document read failed", exc_info=exc)
+                return {"ok": False, "error": str(exc), "top_chunks": []}
+            return {
+                "ok": True,
+                "count": current_count,
+                "top_chunks": [{
+                    "id": record.id,
+                    "source_text": (record.source_text or "")[:220],
+                    "metadata": record.metadata,
+                } for record in records],
+            }
+
         ids = []
         namespace = self._pinecone_index.namespace if hasattr(self._pinecone_index, 'namespace') else os.getenv('PINECONE_NAMESPACE', '')
         try:

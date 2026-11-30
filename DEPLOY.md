@@ -77,5 +77,14 @@ Swap `InMemoryConnector` in `server.py` for `PineconeConnector` /
 The endpoints don't change. See `SMOKE_TEST.md` for the one-line setup per
 backend, and install the matching client + (optionally) Presidio for full
 global name/address detection.
+
+Pinecone document-schema indexes use the Documents API automatically. The app
+supports either a `dense_vector` field or a string field with Pinecone
+integrated embeddings. It scans and cleans every declared string field. If
+there is no unique integrated-embedding field or source-text field, set
+`PINECONE_TEXT_FIELD` in Render; for dense-vector indexes with multiple vector
+fields, set `PINECONE_VECTOR_FIELD`. The SDK requirement is Pinecone v10 or
+later; upgrading it alone does not help if an older app version still calls the
+vectors API.
 ```
 ```

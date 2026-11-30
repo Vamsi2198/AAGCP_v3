@@ -103,7 +103,33 @@ class Migrator:
             if not rec:
                 continue
             rec = rec[0]
-            if rec.source_text:
+            if rec.text_fields:
+                masked_fields = {}
+                n_total = 0
+                for field_name, text in rec.text_fields.items():
+                    masked_fields[field_name], n = self._mask(text)
+                    n_total += n
+                source_field = getattr(store, "source_text_field", None)
+                masked_source = masked_fields.get(source_field, rec.source_text)
+                if masked_source:
+                    integrated = getattr(store, "uses_integrated_embeddings", False)
+                    vec = None if integrated else self.embedder.embed(masked_source)
+                    to_upsert.append(VectorRecord(
+                        rec.id, vec, masked_source,
+                        {**rec.metadata, **masked_fields,
+                         "governed": True, "pii_masked": n_total},
+                        masked_fields,
+                    ))
+                    mrep.reembedded += 1
+                    mrep.pii_tokens_minted += n_total
+                    mrep.reembedded_ids.append(rec.id)
+                    if len(to_upsert) >= batch:
+                        store.upsert(to_upsert); to_upsert = []
+                elif quarantine_when_no_source:
+                    to_delete.append(rec.id)
+                    mrep.quarantined += 1
+                    mrep.quarantined_ids.append(rec.id)
+            elif rec.source_text:
                 masked, n = self._mask(rec.source_text)
                 vec = self.embedder.embed(masked)
                 to_upsert.append(VectorRecord(
